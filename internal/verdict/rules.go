@@ -132,6 +132,9 @@ type Decision struct {
 	// EvidenceIDs are every row considered (active or not), sorted. Replaying
 	// Decide over exactly these rows at AsOf reproduces this decision.
 	EvidenceIDs []int64
+	// SuppressedFingerprints are the sorted, unique evidence fingerprints
+	// ignored during this decision (for example after an overturned dispute).
+	SuppressedFingerprints []string
 	// NeedsReview is set when automated evidence newer than the latest human
 	// confirmation outranks it; a human must re-review.
 	NeedsReview bool
@@ -143,6 +146,13 @@ var ErrNoEvidence = errors.New("verdict: no stored evidence")
 // their detector's class or source, and inconsistent input are errors, never
 // a guessed level.
 func Decide(ev []evidence.Evidence, asOf time.Time, rs Ruleset) (Decision, error) {
+	return DecideWithSuppressed(ev, asOf, rs, nil)
+}
+
+// DecideWithSuppressed applies rs to ev at asOf while ignoring automated
+// evidence whose Fingerprint appears in suppressed (HQ2: overturned disputes
+// store suppressed fingerprints to prevent re-flag loops).
+func DecideWithSuppressed(ev []evidence.Evidence, asOf time.Time, rs Ruleset, suppressed []string) (Decision, error) {
 	if asOf.IsZero() {
 		return Decision{}, errors.New("verdict: as_of is required")
 	}
@@ -154,6 +164,22 @@ func Decide(ev []evidence.Evidence, asOf time.Time, rs Ruleset) (Decision, error
 	}
 	if len(ev) > evidence.MaxPerVerdict {
 		return Decision{}, errors.New("verdict: too much evidence for one decision")
+	}
+
+	var suppressedList []string
+	var suppressedSet map[string]bool
+	if len(suppressed) > 0 {
+		suppressedSet = make(map[string]bool, len(suppressed))
+		for _, fp := range suppressed {
+			if fp == "" {
+				return Decision{}, errors.New("verdict: suppressed fingerprint cannot be empty")
+			}
+			if !suppressedSet[fp] {
+				suppressedSet[fp] = true
+				suppressedList = append(suppressedList, fp)
+			}
+		}
+		slices.Sort(suppressedList)
 	}
 
 	rows := slices.Clone(ev)
@@ -172,7 +198,13 @@ func Decide(ev []evidence.Evidence, asOf time.Time, rs Ruleset) (Decision, error
 	}
 	slices.Sort(ids)
 
-	d := Decision{AsOf: asOf, RulesetVersion: rs.Version, EvidenceIDs: ids, Level: signal.Unknown}
+	d := Decision{
+		AsOf:                   asOf,
+		RulesetVersion:         rs.Version,
+		EvidenceIDs:            ids,
+		SuppressedFingerprints: suppressedList,
+		Level:                  signal.Unknown,
+	}
 
 	var human *evidence.Evidence
 	auto := signal.Unknown
@@ -182,6 +214,9 @@ func Decide(ev []evidence.Evidence, asOf time.Time, rs Ruleset) (Decision, error
 	for i := range rows {
 		e := rows[i]
 		if !e.ActiveAt(asOf) {
+			continue
+		}
+		if !e.IsConfirmation() && e.Fingerprint != "" && suppressedSet[e.Fingerprint] {
 			continue
 		}
 		anyActive = true

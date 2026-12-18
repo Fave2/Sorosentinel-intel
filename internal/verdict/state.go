@@ -31,17 +31,18 @@ const EngineActor = "engine"
 
 // Verdict is the one current verdict per entity.
 type Verdict struct {
-	ID             int64 // 0 until stored
-	EntityID       int64
-	Level          signal.Internal
-	Status         Status
-	Disputed       bool
-	Category       string
-	RuleID         string
-	DecidedBy      string
-	RulesetVersion string
-	AsOf           time.Time
-	EvidenceIDs    []int64
+	ID                     int64 // 0 until stored
+	EntityID               int64
+	Level                  signal.Internal
+	Status                 Status
+	Disputed               bool
+	Category               string
+	RuleID                 string
+	DecidedBy              string
+	RulesetVersion         string
+	AsOf                   time.Time
+	EvidenceIDs            []int64
+	SuppressedFingerprints []string
 }
 
 // Event is one append-only verdict_events row. From is nil on creation.
@@ -62,6 +63,12 @@ func Apply(prev *Verdict, entityID int64, d Decision, actor string) (next Verdic
 	if entityID <= 0 || actor == "" || d.RuleID == "" || d.AsOf.IsZero() {
 		return Verdict{}, Event{}, false, errors.New("verdict: incomplete decision")
 	}
+	if len(d.EvidenceIDs) == 0 {
+		return Verdict{}, Event{}, false, ErrNoEvidence
+	}
+	if _, err := signal.ToPublic(d.Level); err != nil {
+		return Verdict{}, Event{}, false, err
+	}
 	if prev != nil && prev.EntityID != entityID {
 		return Verdict{}, Event{}, false, errors.New("verdict: entity mismatch")
 	}
@@ -80,6 +87,7 @@ func Apply(prev *Verdict, entityID int64, d Decision, actor string) (next Verdic
 		next.ID = prev.ID
 		next.Status = prev.Status
 		next.Disputed = prev.Disputed
+		next.SuppressedFingerprints = slices.Clone(prev.SuppressedFingerprints)
 		if sameDecision(*prev, next) {
 			return *prev, Event{}, false, nil
 		}
@@ -88,6 +96,7 @@ func Apply(prev *Verdict, entityID int64, d Decision, actor string) (next Verdic
 	if prev != nil {
 		cp := *prev
 		cp.EvidenceIDs = slices.Clone(prev.EvidenceIDs)
+		cp.SuppressedFingerprints = slices.Clone(prev.SuppressedFingerprints)
 		from = &cp
 	}
 	reason := ""
@@ -135,11 +144,14 @@ func SetDisputed(prev Verdict, disputed bool, actor, reason string) (Verdict, Ev
 	}
 	from := prev
 	from.EvidenceIDs = slices.Clone(prev.EvidenceIDs)
+	from.SuppressedFingerprints = slices.Clone(prev.SuppressedFingerprints)
 	next := prev
 	next.EvidenceIDs = slices.Clone(prev.EvidenceIDs)
+	next.SuppressedFingerprints = slices.Clone(prev.SuppressedFingerprints)
 	next.Disputed = disputed
 	to := next
 	to.EvidenceIDs = slices.Clone(next.EvidenceIDs)
+	to.SuppressedFingerprints = slices.Clone(next.SuppressedFingerprints)
 	return next, Event{EntityID: prev.EntityID, From: &from, To: to, Actor: actor, Reason: reason}, nil
 }
 
@@ -160,18 +172,58 @@ func SetStatus(prev Verdict, status Status, actor, reason string) (Verdict, Even
 	if prev.Status == status {
 		return Verdict{}, Event{}, fmt.Errorf("%w: already %s", ErrIllegalTransition, status)
 	}
+	if status == Active && len(prev.EvidenceIDs) == 0 {
+		return Verdict{}, Event{}, ErrNoEvidence
+	}
 	from := prev
 	from.EvidenceIDs = slices.Clone(prev.EvidenceIDs)
+	from.SuppressedFingerprints = slices.Clone(prev.SuppressedFingerprints)
 	next := prev
 	next.EvidenceIDs = slices.Clone(prev.EvidenceIDs)
+	next.SuppressedFingerprints = slices.Clone(prev.SuppressedFingerprints)
 	next.Status = status
 	to := next
 	to.EvidenceIDs = slices.Clone(next.EvidenceIDs)
+	to.SuppressedFingerprints = slices.Clone(next.SuppressedFingerprints)
 	return next, Event{EntityID: prev.EntityID, From: &from, To: to, Actor: actor, Reason: reason}, nil
+}
+
+// SuppressFingerprints records one or more evidence fingerprints suppressed by
+// an analyst (for example when overturning a dispute so subsequent detector
+// passes cannot re-flag the same observation). Fingerprints are deduplicated
+// and sorted; reason and analyst actor are recorded in the returned audit event.
+func SuppressFingerprints(prev Verdict, fingerprints []string, actor, reason string) (Verdict, Event, error) {
+	if actor == "" || actor == EngineActor {
+		return Verdict{}, Event{}, errors.New("verdict: suppressions are set by an analyst")
+	}
+	if reason == "" {
+		return Verdict{}, Event{}, errors.New("verdict: suppression reason is required")
+	}
+	if len(fingerprints) == 0 {
+		return Verdict{}, Event{}, errors.New("verdict: at least one fingerprint is required")
+	}
+	merged := make([]string, 0, len(prev.SuppressedFingerprints)+len(fingerprints))
+	merged = append(merged, prev.SuppressedFingerprints...)
+	for _, fp := range fingerprints {
+		if fp == "" {
+			return Verdict{}, Event{}, errors.New("verdict: fingerprint cannot be empty")
+		}
+		merged = append(merged, fp)
+	}
+	slices.Sort(merged)
+	merged = slices.Compact(merged)
+
+	prev.EvidenceIDs = slices.Clone(prev.EvidenceIDs)
+	prev.SuppressedFingerprints = slices.Clone(prev.SuppressedFingerprints)
+	next := prev
+	next.EvidenceIDs = slices.Clone(prev.EvidenceIDs)
+	next.SuppressedFingerprints = merged
+	return next, Event{EntityID: prev.EntityID, From: &prev, To: next, Actor: actor, Reason: reason}, nil
 }
 
 func sameDecision(a, b Verdict) bool {
 	return a.Level == b.Level && a.Status == b.Status && a.Disputed == b.Disputed &&
 		a.Category == b.Category && a.RuleID == b.RuleID && a.RulesetVersion == b.RulesetVersion &&
-		slices.Equal(a.EvidenceIDs, b.EvidenceIDs)
+		slices.Equal(a.EvidenceIDs, b.EvidenceIDs) &&
+		slices.Equal(a.SuppressedFingerprints, b.SuppressedFingerprints)
 }

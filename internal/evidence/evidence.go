@@ -121,6 +121,7 @@ type Evidence struct {
 	PayloadSHA256  string          `json:"payload_sha256,omitempty"`
 	ObservedAt     time.Time       `json:"observed_at"`
 	ExpiresAt      *time.Time      `json:"expires_at,omitempty"`
+	Fingerprint    string          `json:"fingerprint,omitempty"`
 	ConfirmedLevel signal.Internal `json:"confirmed_level,omitempty"` // empty unless a human confirmation
 	ConfirmedBy    string          `json:"confirmed_by,omitempty"`
 }
